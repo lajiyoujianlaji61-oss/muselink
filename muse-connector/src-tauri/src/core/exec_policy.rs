@@ -238,8 +238,7 @@ pub(crate) fn session_command_key(req: &ValidatedExec) -> String {
         ),
         ExecMode::Direct => {
             let name = normalized_program(&req.program);
-            let args_lower: Vec<String> =
-                req.args.iter().map(|a| a.to_ascii_lowercase()).collect();
+            let args_lower: Vec<String> = req.args.iter().map(|a| a.to_ascii_lowercase()).collect();
             let sub = direct_subcommand(&name, &args_lower).unwrap_or("");
             format!("{name}:{sub}")
         }
@@ -868,9 +867,7 @@ fn has_non_readonly_registry_provider(lower: &str) -> bool {
     };
     let segments: Vec<&str> = lower.split([';', '|', '&', '\n']).collect();
     // 跨段关联：注册表引用与写动词分处不同段也命中
-    if segments.iter().any(|s| references_registry(s))
-        && segments.iter().any(|s| has_write_verb(s))
-    {
+    if segments.iter().any(|s| references_registry(s)) && segments.iter().any(|s| has_write_verb(s)) {
         return true;
     }
     segments.iter().any(|segment| {
@@ -1001,7 +998,10 @@ mod tests {
         // Shell 模式按整条命令文本区分：同命令命中，不同命令不互相覆盖
         let ps_a = req_ps("Get-ChildItem");
         let ps_b = req_ps("Remove-Item x");
-        assert_eq!(session_command_key(&ps_a), session_command_key(&req_ps("Get-ChildItem")));
+        assert_eq!(
+            session_command_key(&ps_a),
+            session_command_key(&req_ps("Get-ChildItem"))
+        );
         assert_ne!(session_command_key(&ps_a), session_command_key(&ps_b));
     }
 

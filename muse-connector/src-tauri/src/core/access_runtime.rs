@@ -2182,10 +2182,7 @@ fn production_protection(env: &SensitiveRoots) -> (Vec<PathBuf>, Vec<PathBuf>) {
                 .join("User Data"),
         );
         // Vivaldi keeps the standard Chromium layout under its own vendor dir.
-        push_unique(
-            &mut protected,
-            local.join("Vivaldi").join("User Data"),
-        );
+        push_unique(&mut protected, local.join("Vivaldi").join("User Data"));
     }
     #[cfg(target_os = "macos")]
     if let Some(roaming) = &env.roaming_app_data {
@@ -2881,10 +2878,7 @@ mod tests {
         }
 
         // 启动项与程序目录：允许读，但禁止写
-        for target in [
-            startup.join("evil.bat"),
-            app_dir.join("version.dll"),
-        ] {
+        for target in [startup.join("evil.bat"), app_dir.join("version.dll")] {
             assert!(!protected_path(&target, &protected));
             assert!(protected_path(&target, &write_protected));
         }
@@ -2914,19 +2908,13 @@ mod tests {
         }
         #[cfg(target_os = "macos")]
         {
-            let target = roaming
-                .join("Vivaldi")
-                .join("Default")
-                .join("Login Data");
+            let target = roaming.join("Vivaldi").join("Default").join("Login Data");
             assert!(protected_path(&target, &protected));
             assert!(protected_path(&target, &write_protected));
         }
         #[cfg(target_os = "linux")]
         {
-            let target = roaming
-                .join("vivaldi")
-                .join("Default")
-                .join("Login Data");
+            let target = roaming.join("vivaldi").join("Default").join("Login Data");
             assert!(protected_path(&target, &protected));
             assert!(protected_path(&target, &write_protected));
         }

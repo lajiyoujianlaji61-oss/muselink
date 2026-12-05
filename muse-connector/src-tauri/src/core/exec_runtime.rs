@@ -1056,11 +1056,9 @@ impl ExecRuntime {
         let mut state = self.state.lock().unwrap();
         let had_approvals = !state.approvals.is_empty();
         let count = state.sessions.len();
-        state
-            .sessions
-            .retain(|(token_id, key, _), session| {
-                valid(token_id, &session.root, &session.cwd, key)
-            });
+        state.sessions.retain(|(token_id, key, _), session| {
+            valid(token_id, &session.root, &session.cwd, key)
+        });
         let sessions_changed = count != state.sessions.len();
         let grants_before = state.timed_grants.len();
         state.timed_grants.retain(|token_id, _| {

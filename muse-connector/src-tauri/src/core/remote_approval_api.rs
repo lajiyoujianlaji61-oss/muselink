@@ -736,9 +736,8 @@ async fn api_decide_approval(
         // 单次批准放大为 4 小时目录放行的 allow_session。旧实现的条件
         // 不看 decision 类型且带 && has_pin()：allow_session 在任何 PIN
         // 状态下免检，其余两类在未设 PIN 时整体跳过。
-        let high_privilege = risk == RiskTier::Always
-            || !sandboxed
-            || decision == ApprovalDecision::AllowSession;
+        let high_privilege =
+            risk == RiskTier::Always || !sandboxed || decision == ApprovalDecision::AllowSession;
         if high_privilege {
             if let Err(err) = require_configured_pin(remote, payload.pin.as_deref()) {
                 record_audit(
@@ -986,10 +985,7 @@ async fn api_revoke_sessions(State(state): State<ApiState>, req: Request) -> Res
         match serde_json::from_slice(&bytes) {
             Ok(p) => p,
             Err(_) => {
-                return json_response(
-                    StatusCode::BAD_REQUEST,
-                    json!({"error": "invalid_json"}),
-                );
+                return json_response(StatusCode::BAD_REQUEST, json!({"error": "invalid_json"}));
             }
         }
     };

@@ -3286,7 +3286,9 @@ mod tests {
         let mut second_body = Value::Null;
         for _ in 0..3 {
             let poll: Value = client
-                .get(format!("{origin}/agent/v1/exec/{second_job_id}?wait_ms=10000"))
+                .get(format!(
+                    "{origin}/agent/v1/exec/{second_job_id}?wait_ms=10000"
+                ))
                 .bearer_auth(&agent_key)
                 .send()
                 .await

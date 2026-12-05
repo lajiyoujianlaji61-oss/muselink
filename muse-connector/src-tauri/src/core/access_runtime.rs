@@ -3113,6 +3113,17 @@ mod tests {
             &write_protected
         ));
 
+        // P5 扩围：Shell 启动脚本已升入全保护（与 Windows/Linux 口径一致），
+        // 不再是「仅禁写」——旧断言随策略升级同步更新。
+        assert!(protected_path(
+            &home.join(".zprofile"),
+            &protected
+        ));
+        assert!(protected_path(
+            &home.join(".zprofile"),
+            &write_protected
+        ));
+
         for target in [
             PathBuf::from("/System/Library/CoreServices/Finder.app"),
             PathBuf::from("/Applications/Safari.app"),
@@ -3120,7 +3131,6 @@ mod tests {
             PathBuf::from("/Library/LaunchDaemons/com.evil.daemon.plist"),
             PathBuf::from("/private/etc/sudoers.d/evil"),
             launch_agents.join("com.evil.agent.plist"),
-            home.join(".zprofile"),
             bundle.join("Contents/Info.plist"),
         ] {
             assert!(!protected_path(&target, &protected));

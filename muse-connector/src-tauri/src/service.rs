@@ -3232,7 +3232,9 @@ mod tests {
         assert_eq!(finished["exit_code"], 0);
         assert!(project.join("inside.txt").is_file());
 
-        // 6) 同一项目第二次 cmd：命中本会话豁免直接无感放行，但尝试写工作区外仍被写受限沙箱拦截
+        // 6) P3 新口径：会话放行按命令身份记录（shell 以整条命令文本为准），
+        //    不同文本的第二次 cmd 不再命中第 5 步的放行，须重新确认；相同文本
+        //    仍可无感放行。写工作区外的尝试仍被写受限沙箱拦截。
         let escaped_file = outside.join("nope.txt");
         let second_cmd = client
             .post(format!("{origin}/agent/v1/exec"))
@@ -3247,7 +3249,56 @@ mod tests {
             .send()
             .await
             .unwrap();
-        let second_body = wait_auto_exec_terminal(&client, &origin, &agent_key, second_cmd).await;
+        assert_eq!(second_cmd.status(), 202);
+        let second_pending: Value = second_cmd.json().await.unwrap();
+        assert_eq!(second_pending["status"], "awaiting_approval");
+        let second_approvals = controller.snapshot().pending_approvals;
+        assert_eq!(second_approvals.len(), 1);
+        assert!(second_approvals[0].allow_session);
+
+        // 6b) 与第 4 步完全相同的命令文本：命中第 5 步的会话放行，无感完成
+        let repeat_cmd = client
+            .post(format!("{origin}/agent/v1/exec"))
+            .bearer_auth(&agent_key)
+            .json(&json!({
+                "root": "work",
+                "cwd": "demo-project",
+                "mode": "cmd",
+                "command": "echo inside-ok> inside.txt",
+                "reason": "write test marker",
+                "wait_ms": 10000
+            }))
+            .send()
+            .await
+            .unwrap();
+        let repeat_body = wait_auto_exec_terminal(&client, &origin, &agent_key, repeat_cmd).await;
+        assert_eq!(repeat_body["status"], "completed");
+        assert_eq!(repeat_body["exit_code"], 0);
+
+        // 6c) 批准第 6 步的待确认：作业运行，写工作区外被沙箱拦截
+        assert!(
+            controller
+                .resolve_exec_approval(&second_approvals[0].id, ApprovalDecision::AllowSession)
+                .unwrap()
+        );
+        assert!(controller.snapshot().pending_approvals.is_empty());
+        let second_job_id = second_pending["job_id"].as_str().unwrap().to_owned();
+        let mut second_body = Value::Null;
+        for _ in 0..3 {
+            let poll: Value = client
+                .get(format!("{origin}/agent/v1/exec/{second_job_id}?wait_ms=10000"))
+                .bearer_auth(&agent_key)
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            if poll["status"] != "running" {
+                second_body = poll;
+                break;
+            }
+        }
         assert_eq!(second_body["status"], "completed");
         assert_ne!(second_body["exit_code"], 0);
         assert!(!escaped_file.exists());

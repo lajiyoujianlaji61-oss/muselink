@@ -867,7 +867,8 @@ fn has_non_readonly_registry_provider(lower: &str) -> bool {
     };
     let segments: Vec<&str> = lower.split([';', '|', '&', '\n']).collect();
     // 跨段关联：注册表引用与写动词分处不同段也命中
-    if segments.iter().any(|s| references_registry(s)) && segments.iter().any(|s| has_write_verb(s)) {
+    if segments.iter().any(|s| references_registry(s)) && segments.iter().any(|s| has_write_verb(s))
+    {
         return true;
     }
     segments.iter().any(|segment| {

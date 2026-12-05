@@ -30,6 +30,10 @@ const EXACT_SENSITIVE_NAMES: &[&str] = &[
     "SLACK_TOKEN",
     "DISCORD_TOKEN",
     "TELEGRAM_BOT_TOKEN",
+    // P9：内嵌密码的数据库连接串（整名即凭证，不含既有敏感子串）
+    "DATABASE_URL",
+    "REDIS_URL",
+    "MONGODB_URI",
 ];
 
 /// 变量名中出现任一子串即视为敏感（已统一为大写后比较）。
@@ -43,11 +47,23 @@ const SENSITIVE_SUBSTRINGS: &[&str] = &[
     "PRIVATE_KEY",
     "ACCESS_KEY",
     "CREDENTIAL",
+    // P9 补漏（W 原案与 Neon 补名的并集）：会话与令牌载体、连接串与签名材料
+    "SESSION",
+    "COOKIE",
+    "JWT",
+    "BEARER",
+    "WEBHOOK",
+    "MNEMONIC",
+    "CONNECTION_STRING",
+    "DSN",
 ];
 
 /// 判断环境变量名是否像凭证 / 密钥（大小写不敏感）。
 ///
-/// 仅依据名称判定：命中精确清单，或名称包含任一敏感子串即为敏感。
+/// 仅依据名称判定：命中精确清单、名称包含任一敏感子串、或以 `_KEY`
+/// 结尾（P9：LICENSE_KEY / ENCRYPTION_KEY / SIGNING_KEY 这类裸 KEY
+/// 家族，旧名单只有 API_KEY / PRIVATE_KEY / ACCESS_KEY 三个带前缀的
+/// 子串，整族漏过）即为敏感。
 /// 进程运行所必需的常规变量（`PATH`、`SYSTEMROOT`、`TEMP`、
 /// `USERPROFILE` 等）不含上述子串，不会被误杀。
 pub(crate) fn is_sensitive_env_name(name: &str) -> bool {
@@ -55,7 +71,7 @@ pub(crate) fn is_sensitive_env_name(name: &str) -> bool {
     if EXACT_SENSITIVE_NAMES.contains(&upper.as_str()) {
         return true;
     }
-    SENSITIVE_SUBSTRINGS.iter().any(|s| upper.contains(s))
+    upper.ends_with("_KEY") || SENSITIVE_SUBSTRINGS.iter().any(|s| upper.contains(s))
 }
 
 #[cfg(test)]
@@ -89,6 +105,22 @@ mod tests {
             "MY_ACCESS_KEY_ID",
             "custom_apikey",
             "REFRESH_TOKEN",
+            // P9：连接串整名、会话/令牌载体子串与裸 _KEY 家族
+            "DATABASE_URL",
+            "database_url",
+            "REDIS_URL",
+            "MONGODB_URI",
+            "APP_CONNECTION_STRING",
+            "ODBC_DSN",
+            "SESSION_ID",
+            "APP_COOKIE",
+            "JWT",
+            "BEARER",
+            "WEBHOOK_URL",
+            "WALLET_MNEMONIC",
+            "LICENSE_KEY",
+            "ENCRYPTION_KEY",
+            "SIGNING_KEY",
         ] {
             assert!(is_sensitive_env_name(name), "应判定为敏感: {name}");
         }

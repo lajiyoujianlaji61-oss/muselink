@@ -222,6 +222,50 @@ pub(crate) fn evaluate(req: &ValidatedExec, sensitive_workspace: bool) -> Policy
     }
 }
 
+/// 会话放行的命令身份：程序 + 子命令类别。Session 放行按（令牌、工作区、
+/// 命令身份）记录，使一次「本项目免确认」只覆盖同类命令，而不是该目录下
+/// 的一切命令（与审批弹窗「运行此类中风险命令无需再次确认」的文案一致）。
+/// - Direct：归一化程序名 + 第一个位置参数（子命令）；包管理器跳过
+///   -C / --dir 及其取值，与 classify_node_pm 的口径一致。
+/// - Shell（powershell / cmd）：没有子命令概念，以整条命令文本作为身份，
+///   即放行只对完全相同的命令文本生效。
+pub(crate) fn session_command_key(req: &ValidatedExec) -> String {
+    match req.mode {
+        ExecMode::Powershell | ExecMode::Cmd => format!(
+            "{}:shell:{}",
+            req.program,
+            req.command.as_deref().unwrap_or_default()
+        ),
+        ExecMode::Direct => {
+            let name = normalized_program(&req.program);
+            let args_lower: Vec<String> =
+                req.args.iter().map(|a| a.to_ascii_lowercase()).collect();
+            let sub = direct_subcommand(&name, &args_lower).unwrap_or("");
+            format!("{name}:{sub}")
+        }
+    }
+}
+
+fn direct_subcommand<'a>(program: &str, args_lower: &'a [String]) -> Option<&'a str> {
+    if matches!(program, "pnpm" | "npm" | "yarn" | "npx") {
+        let mut iter = args_lower.iter();
+        while let Some(arg) = iter.next() {
+            if arg == "-c" || arg == "--dir" {
+                let _ = iter.next();
+                continue;
+            }
+            if !arg.starts_with('-') {
+                return Some(arg.as_str());
+            }
+        }
+        return None;
+    }
+    args_lower
+        .iter()
+        .find(|a| !a.starts_with('-'))
+        .map(String::as_str)
+}
+
 /// 纯只读直调命令无需向工作目录写 ACL，仅授予隔离临时目录写权限即可秒级启动。
 pub(crate) fn is_read_only_direct(req: &ValidatedExec) -> bool {
     if req.mode != ExecMode::Direct {
@@ -368,20 +412,28 @@ fn classify_direct(program: &str, args: &[String]) -> (RiskTier, Vec<&'static st
     match name.as_str() {
         "git" => classify_git(&args_lower),
         "cargo" => classify_cargo(&args_lower),
-        "rustc" | "rustfmt" | "rg" | "fd" | "where" | "whoami" | "tsc" | "vite" | "vitest"
-        | "jest" | "pytest" => (RiskTier::Auto, Vec::new()),
+        // 纯编译 / 格式化 / 检索：不加载也不执行项目代码，可直通
+        "rustc" | "rustfmt" | "rg" | "fd" | "where" | "whoami" | "tsc" => {
+            (RiskTier::Auto, Vec::new())
+        }
+        // 测试运行器与前端构建工具会加载并执行项目代码（测试文件、
+        // conftest、vite.config.* 等），不得免弹窗直通
+        "vite" | "vitest" | "jest" | "pytest" => (RiskTier::Session, vec!["runs_project_code"]),
         "pnpm" | "npm" | "yarn" | "npx" => classify_node_pm(&args_lower),
         "go" => match args_lower.first().map(String::as_str) {
-            Some("test" | "build" | "vet" | "fmt" | "version" | "list" | "env") => {
+            // go test 会编译并实际运行测试二进制，等同执行项目代码
+            Some("test") => (RiskTier::Session, vec!["runs_project_code"]),
+            Some("build" | "vet" | "fmt" | "version" | "list" | "env") => {
                 (RiskTier::Auto, Vec::new())
             }
             Some("get" | "install") => (RiskTier::Session, vec!["package_mutation"]),
             _ => (RiskTier::Session, vec!["custom_command"]),
         },
         "dotnet" => match args_lower.first().map(String::as_str) {
-            Some("build" | "test" | "format" | "--info" | "--list-sdks") => {
-                (RiskTier::Auto, Vec::new())
-            }
+            // dotnet build 会执行项目中的 MSBuild 目标与 NuGet 构建脚本，
+            // dotnet test 直接运行测试代码，均等同执行项目代码
+            Some("build" | "test") => (RiskTier::Session, vec!["runs_project_code"]),
+            Some("format" | "--info" | "--list-sdks") => (RiskTier::Auto, Vec::new()),
             Some("add" | "remove" | "restore" | "publish" | "nuget") => {
                 (RiskTier::Session, vec!["package_mutation"])
             }
@@ -464,8 +516,12 @@ fn classify_git(args: &[String]) -> (RiskTier, Vec<&'static str>) {
                 (RiskTier::Auto, Vec::new())
             }
         }
-        "add" | "commit" | "switch" | "checkout" | "restore" | "stash" | "merge"
-        | "cherry-pick" | "fetch" | "pull" => (RiskTier::Auto, Vec::new()),
+        "add" => (RiskTier::Auto, Vec::new()),
+        // commit / merge / cherry-pick 会运行仓库钩子，checkout / switch /
+        // restore / stash 会以仓库内容覆盖工作区并触发过滤器，fetch / pull
+        // 涉及网络与传输助手：均可间接触发项目代码执行或大幅变更工作区
+        "commit" | "switch" | "checkout" | "restore" | "stash" | "merge" | "cherry-pick"
+        | "fetch" | "pull" => (RiskTier::Session, vec!["worktree_mutation"]),
         "push" => {
             if args.iter().any(|a| {
                 a == "--force" || a == "-f" || a == "--force-with-lease" || a == "--delete"
@@ -495,8 +551,13 @@ fn classify_cargo(args: &[String]) -> (RiskTier, Vec<&'static str>) {
         .map(String::as_str)
         .unwrap_or("");
     match sub {
-        "check" | "test" | "build" | "clippy" | "fmt" | "metadata" | "doc" | "bench" | "run"
-        | "tree" => (RiskTier::Auto, Vec::new()),
+        // 凡触发编译的子命令都会执行 build.rs 构建脚本与过程宏（编译期
+        // 任意代码执行）；run / test / bench 还会直接运行构建产物
+        "run" | "test" | "bench" | "build" | "check" | "clippy" | "doc" => {
+            (RiskTier::Session, vec!["runs_project_code"])
+        }
+        // 不编译、不执行：仅格式化源码或读取清单 / 依赖元数据
+        "fmt" | "metadata" | "tree" => (RiskTier::Auto, Vec::new()),
         "clean" | "update" | "add" | "remove" | "install" => {
             (RiskTier::Session, vec!["package_mutation"])
         }
@@ -525,8 +586,10 @@ fn classify_node_pm(args: &[String]) -> (RiskTier, Vec<&'static str>) {
         }
     }
     match sub {
+        // 经包管理器调用的子命令都会执行 package.json 脚本或
+        // node_modules/.bin 中的项目二进制，等同执行项目代码
         "build" | "test" | "lint" | "typecheck" | "check" | "format" | "fmt" | "run" | "exec"
-        | "tsc" | "vite" | "vitest" | "jest" => (RiskTier::Auto, Vec::new()),
+        | "tsc" | "vite" | "vitest" | "jest" => (RiskTier::Session, vec!["runs_project_code"]),
         "install" | "i" | "add" | "remove" | "rm" | "uninstall" | "update" | "up" | "dlx" => {
             (RiskTier::Session, vec!["package_mutation"])
         }
@@ -538,8 +601,12 @@ fn classify_node_pm(args: &[String]) -> (RiskTier, Vec<&'static str>) {
 fn classify_python(args: &[String]) -> (RiskTier, Vec<&'static str>) {
     if args.len() >= 2 && args[0] == "-m" {
         return match args[1].as_str() {
-            "pytest" | "unittest" | "py_compile" | "compileall" | "ruff" | "mypy" | "black"
-            | "flake8" => (RiskTier::Auto, Vec::new()),
+            // 测试运行器会发现并执行项目测试代码
+            "pytest" | "unittest" => (RiskTier::Session, vec!["runs_project_code"]),
+            // 仅编译字节码或做静态检查 / 格式化，不执行项目代码
+            "py_compile" | "compileall" | "ruff" | "mypy" | "black" | "flake8" => {
+                (RiskTier::Auto, Vec::new())
+            }
             "pip" => (RiskTier::Session, vec!["package_mutation"]),
             _ => (RiskTier::Session, vec!["custom_command"]),
         };
@@ -744,8 +811,10 @@ fn has_token_any(haystack: &str, needles: &[&str]) -> bool {
     needles.iter().any(|needle| tokens.contains(needle))
 }
 
-/// 逐段检查 `reg(.exe)` 与 `sc.exe`：仅当每处调用均显式为纯只读查询子命令时放行至 Session，
+/// 逐段检查 `reg(.exe)` 与 `sc(.exe)`：仅当每处调用均显式为纯只读查询子命令时放行至 Session，
 /// 其余（add/delete/save/export/config/stop/start/缺子命令或远端目标 `\\host` 等）一律命中高风险。
+/// P8：裸 `sc` 与 `sc.exe` 同等对待——旧实现只认 sc.exe，cmd/PowerShell 里不带
+/// 后缀的 `sc stop/delete …` 会整段漏检、停留在 Session 档（N1）。
 fn has_non_readonly_reg_or_sc(lower: &str) -> bool {
     lower.split([';', '|', '&', '\n']).any(|segment| {
         let tokens = shell_tokens(segment);
@@ -755,7 +824,7 @@ fn has_non_readonly_reg_or_sc(lower: &str) -> bool {
                 if tokens.get(idx + 1).copied() != Some("query") {
                     return true;
                 }
-            } else if base == "sc.exe"
+            } else if matches!(base, "sc" | "sc.exe")
                 && !matches!(
                     tokens.get(idx + 1).copied(),
                     Some("query" | "queryex" | "qc" | "qdescription" | "enumdepend")
@@ -768,21 +837,51 @@ fn has_non_readonly_reg_or_sc(lower: &str) -> bool {
     })
 }
 
-/// 检查 PowerShell 注册表路径访问：仅当该命令段以明确的只读查询 cmdlet 开头且不含写入/修改动词时
-/// 视为只读诊断，否则一律升级为高风险系统管理操作。
+/// 检查 PowerShell 注册表路径访问（P8 跨段关联口径）：
+/// - 段内规则（原有）：引用注册表路径的段若不以只读查询 cmdlet 开头，命中；
+/// - 跨段规则（新增，堵 N2 管道逃逸）：整条命令任一段引用注册表路径、且
+///   任一段含写入/修改动词或其别名，即命中——`Get-ChildItem HKLM:\… |
+///   Remove-Item` 这类「前段只读放行、后段无注册表字面量」的分片不再逃逸。
+/// 根键在 hkcu:/hklm:/registry:: 之外补 hkcr:/hku:/hkcc:。动词按 token
+/// 匹配（前缀/别名），不做任意子串匹配，避免动词字样出现在参数或字符串
+/// 里时误报（不采整命令子串口径）。
 fn has_non_readonly_registry_provider(lower: &str) -> bool {
-    lower.split([';', '|', '&', '\n']).any(|segment| {
-        if !(segment.contains("hkcu:")
+    let references_registry = |segment: &str| {
+        segment.contains("hkcu:")
             || segment.contains("hklm:")
-            || segment.contains("registry::"))
-        {
+            || segment.contains("hkcr:")
+            || segment.contains("hku:")
+            || segment.contains("hkcc:")
+            || segment.contains("registry::")
+    };
+    let has_write_verb = |segment: &str| {
+        shell_tokens(segment).iter().any(|t| {
+            t.starts_with("set-")
+                || t.starts_with("new-")
+                || t.starts_with("remove-")
+                || t.starts_with("clear-")
+                || t.starts_with("rename-")
+                || t.starts_with("move-")
+                || t.starts_with("copy-")
+                || matches!(*t, "ni" | "ri" | "rp" | "sp" | "clv" | "rni" | "rnp")
+        })
+    };
+    let segments: Vec<&str> = lower.split([';', '|', '&', '\n']).collect();
+    // 跨段关联：注册表引用与写动词分处不同段也命中
+    if segments.iter().any(|s| references_registry(s))
+        && segments.iter().any(|s| has_write_verb(s))
+    {
+        return true;
+    }
+    segments.iter().any(|segment| {
+        if !references_registry(segment) {
             return false;
         }
         let tokens = shell_tokens(segment);
         let Some(first) = tokens.first().copied() else {
             return true;
         };
-        let allowed_read_head = matches!(
+        !matches!(
             first,
             "get-item"
                 | "get-itemproperty"
@@ -793,20 +892,7 @@ fn has_non_readonly_registry_provider(lower: &str) -> bool {
                 | "gp"
                 | "gpv"
                 | "gi"
-        );
-        if !allowed_read_head {
-            return true;
-        }
-        tokens.iter().any(|t| {
-            t.starts_with("set-")
-                || t.starts_with("new-")
-                || t.starts_with("remove-")
-                || t.starts_with("clear-")
-                || t.starts_with("rename-")
-                || t.starts_with("move-")
-                || t.starts_with("copy-")
-                || matches!(*t, "ni" | "ri" | "rp" | "sp" | "clv" | "rni" | "rnp")
-        })
+        )
     })
 }
 
@@ -840,16 +926,35 @@ mod tests {
     }
 
     #[test]
-    fn direct_dev_tools_are_auto_allowed_while_high_risk_require_approval() {
-        let auto = evaluate(&req_direct("cargo", &["test", "--locked"]), false);
-        assert_eq!(auto.tier, RiskTier::Auto);
-        assert!(!auto.allow_session);
+    fn dev_tools_that_execute_project_code_require_session_approval() {
+        // 会触发编译（build.rs / 过程宏）或运行项目代码的命令不再直通
+        let cargo_test = evaluate(&req_direct("cargo", &["test", "--locked"]), false);
+        assert_eq!(cargo_test.tier, RiskTier::Session);
+        assert!(cargo_test.allow_session);
+        assert!(cargo_test.risk_tags.contains(&"runs_project_code"));
 
+        let pnpm_build = evaluate(&req_direct("pnpm", &["-C", "web", "build"]), false);
+        assert_eq!(pnpm_build.tier, RiskTier::Session);
+        assert!(pnpm_build.allow_session);
+        assert!(pnpm_build.risk_tags.contains(&"runs_project_code"));
+
+        let pytest = evaluate(&req_direct("pytest", &["-q"]), false);
+        assert_eq!(pytest.tier, RiskTier::Session);
+        assert!(pytest.risk_tags.contains(&"runs_project_code"));
+
+        let git_checkout = evaluate(&req_direct("git", &["checkout", "main"]), false);
+        assert_eq!(git_checkout.tier, RiskTier::Session);
+        assert!(git_checkout.risk_tags.contains(&"worktree_mutation"));
+
+        // 纯只读命令保持直通
         let git_ok = evaluate(&req_direct("git", &["status", "--short"]), false);
         assert_eq!(git_ok.tier, RiskTier::Auto);
 
-        let pnpm_build = evaluate(&req_direct("pnpm", &["-C", "web", "build"]), false);
-        assert_eq!(pnpm_build.tier, RiskTier::Auto);
+        let git_log = evaluate(&req_direct("git", &["log", "--oneline"]), false);
+        assert_eq!(git_log.tier, RiskTier::Auto);
+
+        let cargo_metadata = evaluate(&req_direct("cargo", &["metadata"]), false);
+        assert_eq!(cargo_metadata.tier, RiskTier::Auto);
 
         let pnpm_install = evaluate(&req_direct("pnpm", &["install"]), false);
         assert_eq!(pnpm_install.tier, RiskTier::Session);
@@ -869,6 +974,35 @@ mod tests {
             false,
         );
         assert_eq!(git_inject.tier, RiskTier::Always);
+    }
+
+    #[test]
+    fn session_command_key_separates_unrelated_commands() {
+        assert_eq!(
+            session_command_key(&req_direct("cargo", &["test", "--locked"])),
+            "cargo:test"
+        );
+        assert_eq!(
+            session_command_key(&req_direct("cargo", &["build"])),
+            "cargo:build"
+        );
+        assert_eq!(
+            session_command_key(&req_direct("pnpm", &["-C", "web", "build"])),
+            "pnpm:build"
+        );
+        assert_eq!(
+            session_command_key(&req_direct("git", &["push", "origin", "feat"])),
+            "git:push"
+        );
+        assert_ne!(
+            session_command_key(&req_direct("git", &["push"])),
+            session_command_key(&req_direct("git", &["commit"]))
+        );
+        // Shell 模式按整条命令文本区分：同命令命中，不同命令不互相覆盖
+        let ps_a = req_ps("Get-ChildItem");
+        let ps_b = req_ps("Remove-Item x");
+        assert_eq!(session_command_key(&ps_a), session_command_key(&req_ps("Get-ChildItem")));
+        assert_ne!(session_command_key(&ps_a), session_command_key(&ps_b));
     }
 
     #[test]
@@ -1132,6 +1266,8 @@ mod tests {
         for readonly_shell in [
             r"reg query HKLM\SYSTEM\CurrentControlSet\Control\CrashControl",
             "sc.exe query type= driver state= all",
+            // P8：裸 sc 的只读查询同样放行（与 sc.exe 口径一致）
+            "sc query wuauserv",
             r"Get-ItemProperty HKLM:\SYSTEM\CurrentControlSet\Control\CrashControl | Format-List",
             r"Get-ChildItem HKLM:\SYSTEM\CurrentControlSet\Services | Select-Object -First 10",
         ] {
@@ -1148,9 +1284,15 @@ mod tests {
             r"reg query HKLM\Software; reg add HKCU\Software\Evil",
             r"reg save HKLM\SAM out.hive",
             "sc.exe stop WinDefend",
+            // P8：裸 sc 的写操作不得再漏检（N1）
+            "sc stop WinDefend",
+            "sc delete myservice",
             r"Set-ItemProperty HKLM:\Software\Test -Name Foo -Value 1",
             r"New-Item HKCU:\Software\Test",
             r"Remove-Item HKCU:\Software\Test",
+            // P8：注册表管道跨段逃逸（N2）与新增根键 hkcr:
+            r"Get-ChildItem HKLM:\Software\Test | Remove-Item",
+            r"Get-ChildItem HKCR:\Software\Test | Remove-Item",
         ] {
             let v = evaluate(&req_ps(mutating_shell), false);
             assert_eq!(v.tier, RiskTier::Always, "cmd {mutating_shell}");

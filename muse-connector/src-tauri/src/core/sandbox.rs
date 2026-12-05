@@ -79,6 +79,9 @@ pub(crate) struct SpawnConfig {
     pub(crate) temp_dir: PathBuf,
     pub(crate) sandboxed: bool,
     pub(crate) write_workspace: bool,
+    /// 授予工作区写权限时必须跳过的保护路径（来自 AccessRuntime 的
+    /// write_protected 全集）；命中路径不盖 ACE、也不下探。
+    pub(crate) protected_paths: Vec<PathBuf>,
     pub(crate) limits: JobLimits,
 }
 
@@ -260,7 +263,7 @@ pub(crate) fn spawn(
     let sandbox_sid = if config.sandboxed {
         let sid = if config.write_workspace {
             let sid = LocalSid::for_workspace(&config.cwd)?;
-            ensure_sandbox_write_access(&config.cwd, sid.0, cancel)?;
+            ensure_sandbox_write_access(&config.cwd, sid.0, cancel, &config.protected_paths)?;
             sid
         } else {
             // 纯只读命令使用单任务临时目录派生 SID，连工作区本身也保持只读
@@ -572,11 +575,20 @@ fn read_logon_sid(token: HANDLE) -> (Vec<u8>, Option<PSID>) {
 
 /// 非递归授予目录及（有界/可取消的）浅层项目文件沙箱写权限。
 /// 使用 SetKernelObjectSecurity 避免 SetNamedSecurityInfoW 在含 node_modules/桌面等大目录上同步递归阻塞数分钟。
+/// `protected` 中的路径（及其子项）绝不盖 ACE、也不下探：否则工作区较宽
+/// （如整机模式下的用户主目录）时，遍历会把 .ssh / .aws / .gemini 等凭证
+/// 目录永久盖上沙箱写权限，等于由沙箱亲手废掉保护清单。
 fn ensure_sandbox_write_access(
     dir: &Path,
     sid: PSID,
     cancel: Option<&AtomicBool>,
+    protected: &[PathBuf],
 ) -> io::Result<()> {
+    // 工作区本身落在保护路径内时不盖任何 ACE：沙箱写入保持被内核拒绝
+    // （fail-closed），而不是先由沙箱开放再指望令牌边界拦住。
+    if super::access::protected_path(dir, protected) {
+        return Ok(());
+    }
     if check_sandbox_ace_single(dir, sid, true)? {
         return Ok(());
     }
@@ -624,6 +636,10 @@ fn ensure_sandbox_write_access(
             }
             let is_dir = meta.is_dir();
             if is_dir && is_heavy_skip_dir(&entry.file_name()) {
+                continue;
+            }
+            // 保护清单路径不盖 ACE、也不下探（与文件 API 共用同一判断）
+            if super::access::protected_path(&path, protected) {
                 continue;
             }
             visited += 1;
@@ -1062,6 +1078,7 @@ mod tests {
                 temp_dir: temp_dir.clone(),
                 sandboxed: true,
                 write_workspace: false,
+                protected_paths: Vec::new(),
                 limits: JobLimits {
                     memory_bytes: Some(DEFAULT_EXEC_MEMORY_BYTES),
                     max_processes: Some(DEFAULT_EXEC_MAX_PROCESSES),
@@ -1092,6 +1109,7 @@ mod tests {
                 temp_dir: temp_dir.clone(),
                 sandboxed: true,
                 write_workspace: true,
+                protected_paths: Vec::new(),
                 limits: JobLimits {
                     memory_bytes: Some(DEFAULT_EXEC_MEMORY_BYTES),
                     max_processes: Some(DEFAULT_EXEC_MAX_PROCESSES),
@@ -1129,6 +1147,7 @@ mod tests {
                 temp_dir: temp_dir.clone(),
                 sandboxed: true,
                 write_workspace: true,
+                protected_paths: Vec::new(),
                 limits: JobLimits {
                     memory_bytes: Some(DEFAULT_EXEC_MEMORY_BYTES),
                     max_processes: Some(DEFAULT_EXEC_MAX_PROCESSES),
@@ -1174,6 +1193,7 @@ mod tests {
                     temp_dir: temp_dir.clone(),
                     sandboxed: true,
                     write_workspace: true,
+                    protected_paths: Vec::new(),
                     limits: JobLimits {
                         memory_bytes: Some(DEFAULT_EXEC_MEMORY_BYTES),
                         max_processes: Some(DEFAULT_EXEC_MAX_PROCESSES),
@@ -1196,7 +1216,7 @@ mod tests {
         // 4) 跨工作区与父子目录严格隔离：即便父目录 base 与另一个项目 sibling 都运行过沙箱命令，
         //    子工作区 workspace 内运行的命令仍不能向父目录或 sibling 写入。
         let parent_sid = LocalSid::for_workspace(&base).unwrap();
-        ensure_sandbox_write_access(&base, parent_sid.0, None).unwrap();
+        ensure_sandbox_write_access(&base, parent_sid.0, None, &[]).unwrap();
         let parent_escape = base.join("parent-escape.txt");
         let parent_proc = spawn(
             &SpawnConfig {
@@ -1210,6 +1230,7 @@ mod tests {
                 temp_dir: temp_dir.clone(),
                 sandboxed: true,
                 write_workspace: true,
+                protected_paths: Vec::new(),
                 limits: JobLimits {
                     memory_bytes: Some(DEFAULT_EXEC_MEMORY_BYTES),
                     max_processes: Some(DEFAULT_EXEC_MAX_PROCESSES),

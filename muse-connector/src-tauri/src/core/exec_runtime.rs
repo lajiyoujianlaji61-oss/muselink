@@ -14,7 +14,7 @@ use super::access_runtime::AccessRuntime;
 use super::agent_tokens::AgentPrincipal;
 use super::audit::{Audit, AuditEntry, now_iso};
 use super::exec_policy::{
-    ExecMode, ExecRequest, RiskTier, ValidatedExec, evaluate, validate_request,
+    ExecMode, ExecRequest, RiskTier, ValidatedExec, evaluate, session_command_key, validate_request,
 };
 use super::token;
 
@@ -182,6 +182,8 @@ pub struct SessionGrantView {
     pub token_id: String,
     pub token_label: String,
     pub workspace_path: String,
+    /// 本次放行覆盖的命令身份（程序 + 子命令类别），与放行记录的键一致
+    pub command_key: String,
     pub expires_at_ms: u64,
     pub expired: bool,
 }
@@ -311,6 +313,7 @@ struct SessionEntry {
     root: String,
     cwd: String,
     display_path: String,
+    command_key: String,
     expires_at: Instant,
     expires_at_ms: u64,
 }
@@ -348,7 +351,8 @@ struct PruneOutcome {
 struct State {
     jobs: HashMap<String, JobRecord>,
     approvals: HashMap<String, PendingApproval>,
-    sessions: HashMap<(String, PathBuf), SessionEntry>,
+    /// 放行记录按（令牌、工作区、命令身份）索引：一次放行只覆盖同类命令
+    sessions: HashMap<(String, PathBuf, String), SessionEntry>,
     recent_expired_sessions: VecDeque<(Instant, SessionGrantView)>,
     timed_grants: HashMap<String, TimedGrantEntry>,
     recent_execs: VecDeque<RecentExecView>,
@@ -432,7 +436,7 @@ impl State {
         if had_approvals && self.approvals.is_empty() {
             drained = true;
         }
-        let expired_session_keys: Vec<(String, PathBuf)> = self
+        let expired_session_keys: Vec<(String, PathBuf, String)> = self
             .sessions
             .iter()
             .filter(|(_, entry)| entry.expires_at <= now)
@@ -442,7 +446,9 @@ impl State {
             if let Some(entry) = self.sessions.remove(&key) {
                 changed = true;
                 self.recent_expired_sessions.retain(|(_, s)| {
-                    !(s.token_id == entry.token_id && s.workspace_path == entry.display_path)
+                    !(s.token_id == entry.token_id
+                        && s.workspace_path == entry.display_path
+                        && s.command_key == entry.command_key)
                 });
                 self.recent_expired_sessions.push_front((
                     now,
@@ -450,6 +456,7 @@ impl State {
                         token_id: entry.token_id,
                         token_label: entry.token_label,
                         workspace_path: entry.display_path,
+                        command_key: entry.command_key,
                         expires_at_ms: entry.expires_at_ms,
                         expired: true,
                     },
@@ -766,6 +773,7 @@ impl ExecRuntime {
                     .map(|p| p.display_label())
                     .unwrap_or_else(|| s.token_label.clone()),
                 workspace_path: s.display_path.clone(),
+                command_key: s.command_key.clone(),
                 expires_at_ms: s.expires_at_ms,
                 expired: false,
             })
@@ -1050,7 +1058,7 @@ impl ExecRuntime {
         let count = state.sessions.len();
         state
             .sessions
-            .retain(|(token_id, key), session| valid(token_id, &session.root, &session.cwd, key));
+            .retain(|(token_id, key, _), session| valid(token_id, &session.root, &session.cwd, key));
         let sessions_changed = count != state.sessions.len();
         let grants_before = state.timed_grants.len();
         state.timed_grants.retain(|token_id, _| {
@@ -1123,7 +1131,7 @@ impl ExecRuntime {
         let had_approvals = !state.approvals.is_empty();
         let sessions_before = state.sessions.len();
         let expired_sessions_before = state.recent_expired_sessions.len();
-        state.sessions.retain(|(tid, _), _| tid != token_id);
+        state.sessions.retain(|(tid, _, _), _| tid != token_id);
         state
             .recent_expired_sessions
             .retain(|(_, s)| s.token_id != token_id);
@@ -1212,7 +1220,11 @@ impl ExecRuntime {
             authorized_workspace_for(&self.access, principal, &validated.root, &validated.cwd_rel)?;
         let verdict = evaluate(&validated, sensitive_workspace);
         let workspace_key = normalize_workspace_key(&workspace_dir);
-        let session_key = (principal.token_id.clone(), workspace_key.clone());
+        let session_key = (
+            principal.token_id.clone(),
+            workspace_key.clone(),
+            session_command_key(&validated),
+        );
         let token_label = principal.display_label();
         let now = Instant::now();
 
@@ -1549,16 +1561,22 @@ impl ExecRuntime {
                     if decision == ApprovalDecision::AllowSession && pending.view.allow_session {
                         state.recent_expired_sessions.retain(|(_, s)| {
                             !(s.token_id == pending.token_id
-                                && s.workspace_path == pending.view.workspace_path)
+                                && s.workspace_path == pending.view.workspace_path
+                                && s.command_key == session_command_key(&pending.validated))
                         });
                         state.sessions.insert(
-                            (pending.token_id.clone(), pending.workspace_key.clone()),
+                            (
+                                pending.token_id.clone(),
+                                pending.workspace_key.clone(),
+                                session_command_key(&pending.validated),
+                            ),
                             SessionEntry {
                                 token_id: pending.token_id.clone(),
                                 token_label: pending.token_label.clone(),
                                 root: pending.view.root.clone(),
                                 cwd: pending.view.cwd.clone(),
                                 display_path: pending.view.workspace_path.clone(),
+                                command_key: session_command_key(&pending.validated),
                                 expires_at: now + SESSION_TTL,
                                 expires_at_ms: epoch_ms_after(SESSION_TTL),
                             },
@@ -2031,6 +2049,7 @@ fn run_process(
             temp_dir: job_temp.to_path_buf(),
             sandboxed: !req.unsandboxed,
             write_workspace,
+            protected_paths: access.write_protected_paths().to_vec(),
             limits: JobLimits {
                 memory_bytes: Some(DEFAULT_EXEC_MEMORY_BYTES),
                 max_processes: Some(DEFAULT_EXEC_MAX_PROCESSES),
@@ -2260,13 +2279,18 @@ mod tests {
                 },
             );
             st.sessions.insert(
-                ("tok_1".into(), PathBuf::from("c:/proj")),
+                (
+                    "tok_1".into(),
+                    PathBuf::from("c:/proj"),
+                    "cargo:test".into(),
+                ),
                 SessionEntry {
                     token_id: "tok_1".into(),
                     token_label: "Muse-A".into(),
                     root: "work".into(),
                     cwd: "proj".into(),
                     display_path: "C:\\proj".into(),
+                    command_key: "cargo:test".into(),
                     expires_at: past,
                     expires_at_ms: 1,
                 },

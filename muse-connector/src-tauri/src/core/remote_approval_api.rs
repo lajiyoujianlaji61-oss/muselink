@@ -25,7 +25,7 @@ use super::exec_runtime::{
 };
 use super::remote_approval::{
     APPROVAL_COOKIE_NAME, APPROVAL_CSRF_HEADER, AuthenticatedRemoteDevice, PairError,
-    PinVerifyError,
+    PinVerifyError, RemoteApprovalRuntime,
 };
 
 const INDEX_HTML: &str = include_str!("remote_approval_assets/index.html");
@@ -211,6 +211,19 @@ fn is_https_request(headers: &HeaderMap) -> bool {
         }
     }
     false
+}
+
+/// P11：会话 Cookie 的 Secure 判定。控制器在场即意味着隧道供应商已
+/// 配置（Serve / Funnel / Cloudflare 三种供应商的链路都是 HTTPS，见
+/// ServiceController::exposure_mode），此时强制 Secure，不再依赖
+/// X-Forwarded-Proto / Host 头推断——自建反代把 Host 改写为回环且未
+/// 透传 XFP 的拓扑下，旧推断会让会话 Cookie 漏掉 Secure。无控制器
+/// （本地直连的开发/测试形态）时回退旧推断。
+fn session_cookie_secure(state: &ApiState, headers: &HeaderMap) -> bool {
+    if state.controller().is_some() {
+        return true;
+    }
+    is_https_request(headers)
 }
 
 fn build_session_cookie(secret: &str, secure: bool) -> String {
@@ -508,7 +521,7 @@ async fn api_pair(State(state): State<ApiState>, req: Request) -> Response {
         Ok(p) => p,
         Err(resp) => return resp,
     };
-    let secure = is_https_request(&parts.headers);
+    let secure = session_cookie_secure(&state, &parts.headers);
     let audit = state.audit();
     match remote.redeem_pairing_code(
         &payload.code,
@@ -625,7 +638,7 @@ async fn api_logout(State(state): State<ApiState>, req: Request) -> Response {
         200,
         Some(format!("remote_web:{}:{}", device.device_id, device.label)),
     );
-    let secure = is_https_request(&parts.headers);
+    let secure = session_cookie_secure(&state, &parts.headers);
     let mut resp = json_response(StatusCode::OK, json!({"ok": true}));
     if let Ok(val) = HeaderValue::from_str(&clear_session_cookie(secure)) {
         resp.headers_mut().append(header::SET_COOKIE, val);
@@ -653,6 +666,20 @@ fn pin_error_response(err: PinVerifyError) -> Response {
             json!({"error": "pin_locked"}),
         ),
     }
+}
+
+/// P6：远程高权操作的 PIN 门，一律收口。旧实现把检查写成
+/// 「高权条件 && has_pin()」——未设 PIN 时整段跳过，没设 PIN 反而成了
+/// 最弱状态。新口径：高权操作必须已设 PIN 且本次请求通过验证；未设
+/// PIN 直接以 pin_required 拒绝，远程端只能执行低权操作。
+fn require_configured_pin(
+    remote: &RemoteApprovalRuntime,
+    supplied: Option<&str>,
+) -> Result<(), PinVerifyError> {
+    if !remote.has_pin() {
+        return Err(PinVerifyError::Missing);
+    }
+    remote.verify_pin_if_configured(supplied)
 }
 
 async fn api_decide_approval(
@@ -705,8 +732,15 @@ async fn api_decide_approval(
                 json!({"error": "approval_not_found"}),
             );
         };
-        if (risk == RiskTier::Always || !sandboxed) && remote.has_pin() {
-            if let Err(err) = remote.verify_pin_if_configured(payload.pin.as_deref()) {
+        // P6：高权批准一律过 PIN 门——Always 档、未沙箱命令，以及把
+        // 单次批准放大为 4 小时目录放行的 allow_session。旧实现的条件
+        // 不看 decision 类型且带 && has_pin()：allow_session 在任何 PIN
+        // 状态下免检，其余两类在未设 PIN 时整体跳过。
+        let high_privilege = risk == RiskTier::Always
+            || !sandboxed
+            || decision == ApprovalDecision::AllowSession;
+        if high_privilege {
+            if let Err(err) = require_configured_pin(remote, payload.pin.as_deref()) {
                 record_audit(
                     &state,
                     "POST",
@@ -806,23 +840,24 @@ async fn api_grant_timed(State(state): State<ApiState>, req: Request) -> Respons
     }
     let remote = state.remote_approval().unwrap();
     let actor_label = format!("remote_web:{}:{}", device.device_id, device.label);
-    if payload.tier == TimedGrantTier::Full && remote.has_pin() {
-        if let Err(err) = remote.verify_pin_if_configured(payload.pin.as_deref()) {
-            record_audit(
-                &state,
-                "POST",
-                "/approval/api/timed-grants",
-                true,
-                Some("pin_failed:timed_full".into()),
-                if err == PinVerifyError::Locked {
-                    429
-                } else {
-                    403
-                },
-                Some(actor_label),
-            );
-            return pin_error_response(err);
-        }
+    // P6：任一档定时授予（Sandbox 与 Full）一律过 PIN 门。旧实现只查
+    // Full 档且带 && has_pin()：Sandbox 档在任何 PIN 状态下免检，Full
+    // 档在未设 PIN 时整体跳过。不采「时长超 30 分钟才强制」的折中。
+    if let Err(err) = require_configured_pin(remote, payload.pin.as_deref()) {
+        record_audit(
+            &state,
+            "POST",
+            "/approval/api/timed-grants",
+            true,
+            Some(format!("pin_failed:timed:{}", payload.tier.as_str())),
+            if err == PinVerifyError::Locked {
+                429
+            } else {
+                403
+            },
+            Some(actor_label),
+        );
+        return pin_error_response(err);
     }
 
     let actor = ApprovalActor::RemoteWeb {
@@ -933,12 +968,31 @@ async fn api_revoke_sessions(State(state): State<ApiState>, req: Request) -> Res
         Ok(d) => d,
         Err(resp) => return resp,
     };
-    let payload: RevokeSessionsRequest = to_bytes(body, MAX_JSON_BODY)
-        .await
-        .ok()
-        .filter(|b| !b.is_empty())
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or_default();
+    let bytes = match to_bytes(body, MAX_JSON_BODY).await {
+        Ok(b) => b,
+        Err(_) => {
+            return json_response(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                json!({"error": "payload_too_large"}),
+            );
+        }
+    };
+    // P11：与同文件其他端点对齐——空请求体按默认请求（全量撤销）处理；
+    // 非空但畸形的 JSON 直接 400 invalid_json，不再像旧实现那样静默
+    // 回退默认值、把一次坏请求放大成全量撤销。
+    let payload: RevokeSessionsRequest = if bytes.is_empty() {
+        RevokeSessionsRequest::default()
+    } else {
+        match serde_json::from_slice(&bytes) {
+            Ok(p) => p,
+            Err(_) => {
+                return json_response(
+                    StatusCode::BAD_REQUEST,
+                    json!({"error": "invalid_json"}),
+                );
+            }
+        }
+    };
     let audit_detail = if let (Some(tid), Some(ws)) = (
         payload.token_id.as_deref().filter(|s| !s.is_empty()),
         payload.workspace_path.as_deref().filter(|s| !s.is_empty()),

@@ -1134,6 +1134,12 @@ impl AccessRuntime {
         protected_path(path, &self.write_protected)
     }
 
+    /// 写保护路径全集：沙箱在工作区内授予写权限时必须跳过这些路径，
+    /// 与文件 API 的保护口径保持一致（同一份清单，单一事实来源）。
+    pub(crate) fn write_protected_paths(&self) -> &[PathBuf] {
+        &self.write_protected
+    }
+
     pub(crate) fn agent_listing_entry_allowed(&self, path: &Path) -> bool {
         !protected_path(path, &self.protected)
             && super::access::canonicalize_direct(path)
@@ -1741,14 +1747,18 @@ impl AccessRuntime {
                 .roots_for(Operation::Search, &local_roots)
                 .filter(|roots| !roots.is_empty())
                 .ok_or(AgentSearchError::Forbidden)?;
-            let mut roots = global_roots.clone();
-            if let Some(p) = principal.as_ref() {
-                roots.retain(|alias, _| p.allows_root(alias));
-                if roots.is_empty() {
-                    return Err(AgentSearchError::Forbidden);
-                }
-            }
-            let full_global_scope = roots.len() == global_roots.len();
+            // 与 read/list 相同的作用域交集：受限令牌按
+            // roots_for_policy_and_principal 计算有效根——全根条目映射到根目录
+            // 本身，子目录条目解析为子目录路径并以条目串为根键。旧实现仅按根
+            // alias 用 allows_root 放行，会让只授权 alias/sub 的令牌扫到整个
+            // 父根目录的文件名/路径/大小/时间戳（子目录令牌搜索越权）。
+            let mut roots = match principal.as_ref() {
+                Some(p) => self
+                    .roots_for_policy_and_principal(&policy, p, Operation::Search)
+                    .ok_or(AgentSearchError::Forbidden)?,
+                None => global_roots.clone(),
+            };
+            let full_global_scope = roots == global_roots;
             let authorized_roots: Vec<_> = roots.values().cloned().collect();
             if let Some(root) = request.root.as_ref() {
                 let path = roots
@@ -1768,18 +1778,33 @@ impl AccessRuntime {
                 .or((!full_global_scope).then_some("__scoped_token__"));
             let index = self.scoped_index(&roots, index_scope_key);
             let allows = |alias: &str, relative: &str| {
-                !cancel.load(Ordering::Acquire)
-                    && principal.as_ref().is_none_or(|p| p.allows_root(alias))
-                    && policy
-                        .resolve(
-                            Operation::Search,
-                            &local_roots,
-                            &self.protected,
-                            alias,
-                            relative,
-                        )
-                        .ok()
-                        .is_some_and(|path| path.exists())
+                if cancel.load(Ordering::Acquire) {
+                    return false;
+                }
+                if let Some(p) = principal.as_ref()
+                    && !p.allows_root(alias)
+                {
+                    return false;
+                }
+                // 命中以搜索根为基准：受限令牌的根键是作用域条目（alias 或
+                // alias/sub），须拆回真实根 alias 并把子目录前缀拼回相对路径
+                // 后再做保护校验，与 resolve_agent_file_for 的口径一致。
+                let (root_alias, prefix) = agent_tokens::split_root_scope(alias);
+                let combined = match prefix {
+                    Some(prefix) if relative.is_empty() => prefix.to_owned(),
+                    Some(prefix) => format!("{prefix}/{relative}"),
+                    None => relative.to_owned(),
+                };
+                policy
+                    .resolve(
+                        Operation::Search,
+                        &local_roots,
+                        &self.protected,
+                        root_alias,
+                        &combined,
+                    )
+                    .ok()
+                    .is_some_and(|path| path.exists())
             };
             let result = self.run_index_search(
                 &index,
@@ -2089,14 +2114,20 @@ fn production_protection(env: &SensitiveRoots) -> (Vec<PathBuf>, Vec<PathBuf>) {
     let mut protected = Vec::new();
     push_unique(&mut protected, env.profile_home.clone());
     if let Some(home) = &env.user_home {
-        for dir in [".ssh", ".aws", ".gnupg", ".docker", ".kube", ".azure"] {
+        // .gemini holds the Antigravity (agy) config, including MCP server
+        // launch definitions: overwriting it plants code that runs at the
+        // next agy start, so the whole directory is credential-grade.
+        for dir in [
+            ".ssh", ".aws", ".gnupg", ".docker", ".kube", ".azure", ".gemini",
+        ] {
             push_unique(&mut protected, home.join(dir));
         }
         // gcloud credentials (standard location; Windows also uses Roaming, see below).
         push_unique(&mut protected, home.join(".config").join("gcloud"));
         // Package-manager config files can embed auth tokens: block reads and
-        // searches too, not just writes.
-        for file in [".npmrc", ".pypirc"] {
+        // searches too, not just writes. .git-credentials and .netrc are the
+        // same class (plaintext tokens / passwords in the home root).
+        for file in [".npmrc", ".pypirc", ".git-credentials", ".netrc"] {
             push_unique(&mut protected, home.join(file));
         }
         // Firefox credentials on Linux (logins.json / key4.db in the profile store).
@@ -2119,6 +2150,16 @@ fn production_protection(env: &SensitiveRoots) -> (Vec<PathBuf>, Vec<PathBuf>) {
             &mut protected,
             roaming.join("Mozilla").join("Firefox").join("Profiles"),
         );
+        // Windows DPAPI master keys and the Credential Manager / Vault
+        // stores: whoever reads these can unwrap every DPAPI-sealed secret
+        // of the user (browser cookies included).
+        for dir in ["Protect", "Credentials", "Vault"] {
+            push_unique(&mut protected, roaming.join("Microsoft").join(dir));
+        }
+        // Opera keeps its profile containers (Opera Stable / Opera GX
+        // Stable, each with its own Login Data) directly under
+        // %APPDATA%\Opera Software; there is no "User Data" level.
+        push_unique(&mut protected, roaming.join("Opera Software"));
     }
     #[cfg(windows)]
     if let Some(local) = &env.local_app_data {
@@ -2133,6 +2174,18 @@ fn production_protection(env: &SensitiveRoots) -> (Vec<PathBuf>, Vec<PathBuf>) {
             &mut protected,
             local.join("Microsoft").join("Edge").join("User Data"),
         );
+        push_unique(
+            &mut protected,
+            local
+                .join("BraveSoftware")
+                .join("Brave-Browser")
+                .join("User Data"),
+        );
+        // Vivaldi keeps the standard Chromium layout under its own vendor dir.
+        push_unique(
+            &mut protected,
+            local.join("Vivaldi").join("User Data"),
+        );
     }
     #[cfg(target_os = "macos")]
     if let Some(roaming) = &env.roaming_app_data {
@@ -2140,12 +2193,13 @@ fn production_protection(env: &SensitiveRoots) -> (Vec<PathBuf>, Vec<PathBuf>) {
         // where Chromium profiles have no "User Data" level.
         push_unique(&mut protected, roaming.join("Google").join("Chrome"));
         push_unique(&mut protected, roaming.join("Microsoft Edge"));
+        push_unique(&mut protected, roaming.join("Vivaldi"));
         push_unique(&mut protected, roaming.join("Firefox").join("Profiles"));
     }
     #[cfg(target_os = "linux")]
     if let Some(roaming) = &env.roaming_app_data {
         // roaming_app_data resolves to ~/.config on Linux.
-        for dir in ["google-chrome", "chromium", "microsoft-edge"] {
+        for dir in ["google-chrome", "chromium", "microsoft-edge", "vivaldi"] {
             push_unique(&mut protected, roaming.join(dir));
         }
     }
@@ -2173,11 +2227,20 @@ fn production_protection(env: &SensitiveRoots) -> (Vec<PathBuf>, Vec<PathBuf>) {
         push_unique(&mut write_protected, local.join("Programs"));
     }
     if let Some(documents) = &env.documents {
+        // PowerShell profile directories hold startup scripts that run at
+        // every shell launch; they can also embed hardcoded secrets, and an
+        // agent has no legitimate need to read them — full protection, not
+        // just write protection (P5 upgrade). write_protected is cloned from
+        // protected before this point, so push into both lists explicitly.
         for dir in ["PowerShell", "WindowsPowerShell"] {
+            push_unique(&mut protected, documents.join(dir));
             push_unique(&mut write_protected, documents.join(dir));
         }
     }
     if let Some(home) = &env.user_home {
+        // .gitconfig can carry credential helpers / include paths, and the
+        // shell startup scripts run at every shell launch: same upgrade to
+        // full protection (read + search + write).
         for file in [
             ".gitconfig",
             ".bashrc",
@@ -2187,6 +2250,7 @@ fn production_protection(env: &SensitiveRoots) -> (Vec<PathBuf>, Vec<PathBuf>) {
             ".zshenv",
             ".profile",
         ] {
+            push_unique(&mut protected, home.join(file));
             push_unique(&mut write_protected, home.join(file));
         }
         #[cfg(target_os = "macos")]
@@ -2677,6 +2741,41 @@ mod tests {
             assert!(protected_path(&target, &write_protected));
         }
 
+        // AI 工具配置与遗留凭据文件：.gemini（agy 配置）整目录、.git-credentials / .netrc
+        for target in [
+            home.join(".gemini").join("config").join("mcp_config.json"),
+            home.join(".git-credentials"),
+            home.join(".netrc"),
+        ] {
+            assert!(protected_path(&target, &protected));
+            assert!(protected_path(&target, &write_protected));
+        }
+
+        // Windows DPAPI / 凭据管理器与 Brave / Opera 凭证库
+        #[cfg(windows)]
+        for target in [
+            roaming
+                .join("Microsoft")
+                .join("Protect")
+                .join("S-1-5-21-1000")
+                .join("key"),
+            roaming.join("Microsoft").join("Credentials").join("cred"),
+            roaming.join("Microsoft").join("Vault").join("vault"),
+            local
+                .join("BraveSoftware")
+                .join("Brave-Browser")
+                .join("User Data")
+                .join("Default")
+                .join("Login Data"),
+            roaming
+                .join("Opera Software")
+                .join("Opera Stable")
+                .join("Login Data"),
+        ] {
+            assert!(protected_path(&target, &protected));
+            assert!(protected_path(&target, &write_protected));
+        }
+
         // 浏览器凭证库（Windows）：gcloud 的 Roaming 位置、Chromium 的 User Data 容器与 Firefox 的 Profiles 容器整体保护
         #[cfg(windows)]
         for target in [
@@ -2781,14 +2880,54 @@ mod tests {
             assert!(!protected_path(&target, &write_protected));
         }
 
-        // 启动项、PowerShell Profile、.gitconfig 与程序目录：允许读，但禁止写
+        // 启动项与程序目录：允许读，但禁止写
         for target in [
             startup.join("evil.bat"),
-            ps_profile.join("Microsoft.PowerShell_profile.ps1"),
-            home.join(".gitconfig"),
             app_dir.join("version.dll"),
         ] {
             assert!(!protected_path(&target, &protected));
+            assert!(protected_path(&target, &write_protected));
+        }
+
+        // .gitconfig、Shell 启动脚本与 PowerShell Profile 目录（P5 扩围）：
+        // 从仅防写升入全保护（读写搜全拦），两份清单都须命中
+        for target in [
+            home.join(".gitconfig"),
+            home.join(".bashrc"),
+            home.join(".zshrc"),
+            ps_profile.join("Microsoft.PowerShell_profile.ps1"),
+        ] {
+            assert!(protected_path(&target, &protected));
+            assert!(protected_path(&target, &write_protected));
+        }
+
+        // Vivaldi 凭证库（P5 扩围）：与 Brave / Chrome 同级的 Chromium 容器
+        #[cfg(windows)]
+        {
+            let target = local
+                .join("Vivaldi")
+                .join("User Data")
+                .join("Default")
+                .join("Login Data");
+            assert!(protected_path(&target, &protected));
+            assert!(protected_path(&target, &write_protected));
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let target = roaming
+                .join("Vivaldi")
+                .join("Default")
+                .join("Login Data");
+            assert!(protected_path(&target, &protected));
+            assert!(protected_path(&target, &write_protected));
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let target = roaming
+                .join("vivaldi")
+                .join("Default")
+                .join("Login Data");
+            assert!(protected_path(&target, &protected));
             assert!(protected_path(&target, &write_protected));
         }
 
@@ -3141,6 +3280,97 @@ mod tests {
                 )
                 .is_err()
         );
+
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[tokio::test]
+    async fn subfolder_scoped_token_search_stays_inside_its_subfolder() {
+        // 回归：子目录受限令牌调用 /search 时只能命中其子目录内的文件名，
+        // 不能枚举父根目录下其它子目录的文件名/路径（旧实现按根 alias 放行）。
+        let base = std::env::temp_dir().join(format!("muse-subscope-search-{}", token::generate()));
+        let home = base.join("home");
+        let work = base.join("workspace");
+        let frontend = work.join("frontend");
+        let secret_dir = work.join("secret");
+        for dir in [&home, &frontend, &secret_dir] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(frontend.join("index.ts"), b"export const ok = 1;").unwrap();
+        std::fs::write(secret_dir.join("key.txt"), b"top-secret").unwrap();
+
+        let profile = RuntimeProfile {
+            kind: crate::profile::ProfileKind::Development,
+            home: home.clone(),
+            onboarding_qa: false,
+        };
+        let (runtime, err) = AccessRuntime::open(&profile);
+        assert!(err.is_none());
+        let policy = AccessPolicy {
+            mode: ScopeMode::Folders,
+            roots: BTreeMap::from([("workspace".into(), work.clone())]),
+            search: GrantScope::Folders,
+            read: GrantScope::Folders,
+            write: GrantScope::Folders,
+            folder_grants: None,
+            disks: None,
+        };
+        runtime.save(policy, false).unwrap();
+
+        let issued = runtime
+            .create_agent_token(
+                AgentTokenDraft {
+                    note: "前端专用-搜索".into(),
+                    scopes: AgentTokenScopes {
+                        search: true,
+                        read: true,
+                        write: false,
+                        exec: false,
+                    },
+                    roots: Some(BTreeSet::from(["workspace/frontend".into()])),
+                },
+                false,
+                |_| {},
+            )
+            .unwrap();
+        let header = format!("Bearer {}", issued.secret);
+
+        let search_until_complete = |name: &str| {
+            let runtime = runtime.clone();
+            let header = header.clone();
+            let name = name.to_owned();
+            async move {
+                let mut last = None;
+                for _ in 0..50 {
+                    let result = runtime
+                        .clone()
+                        .search_agent(
+                            &header,
+                            SearchRequest {
+                                name: name.clone(),
+                                refresh: true,
+                                ..Default::default()
+                            },
+                        )
+                        .await
+                        .unwrap();
+                    if result.complete {
+                        return result;
+                    }
+                    last = Some(result);
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+                last.unwrap()
+            }
+        };
+
+        let inside = search_until_complete("index.ts").await;
+        assert_eq!(inside.hits.len(), 1);
+        assert_eq!(inside.hits[0].root, "workspace/frontend");
+        assert_eq!(inside.hits[0].path, "index.ts");
+
+        let outside = search_until_complete("key.txt").await;
+        assert!(outside.hits.is_empty());
 
         let _ = std::fs::remove_dir_all(base);
     }

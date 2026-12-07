@@ -1,0 +1,79 @@
+# 自用 NSIS 打包（fork 自用，不走 release.yml、不打 tag、不发 Release）
+#
+# 触发：手动 dispatch，或推送到本分支时改动 tauri.conf.json / 本文件。
+# 产物：未签名 NSIS 安装包，以 Actions Artifact 形式下载。
+# 更新通道已在 tauri.conf.json 关掉（方案 A）：不生成 updater 产物，
+# 也不再指向作者仓库的 latest.json，官方新版无法覆盖本改版。
+
+name: Build NSIS installer (self-use)
+
+on:
+  push:
+    branches:
+      - "codex/w-patches-v051"
+    paths:
+      - "muse-connector/src-tauri/tauri.conf.json"
+      - ".github/workflows/build-nsis.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build-nsis:
+    name: Build NSIS installer
+    runs-on: windows-latest
+    timeout-minutes: 60
+    env:
+      CARGO_TERM_COLOR: always
+      RUST_BACKTRACE: "1"
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Install pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 11.7.0
+
+      - name: Install Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: muse-connector/pnpm-lock.yaml
+
+      - name: Show toolchain
+        run: |
+          node --version
+          pnpm --version
+          rustc -vV
+          cargo fmt --version
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: muse-connector/src-tauri
+
+      - name: Check Rust formatting
+        run: cargo fmt --manifest-path muse-connector/src-tauri/Cargo.toml --all -- --check
+
+      - name: Install locked dependencies
+        run: pnpm -C muse-connector install --frozen-lockfile
+
+      - name: Run Rust tests
+        run: cargo test --manifest-path muse-connector/src-tauri/Cargo.toml --locked
+
+      - name: Build NSIS installer
+        run: pnpm -C muse-connector tauri build --bundles nsis
+
+      - name: Upload NSIS installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: muselink-nsis-self-use
+          path: muse-connector/src-tauri/target/release/bundle/nsis/*.exe
+          retention-days: 30

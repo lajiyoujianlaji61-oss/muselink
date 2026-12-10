@@ -179,7 +179,7 @@ fn has_nsis_uninstaller(install_dir: &Path) -> bool {
 }
 
 pub fn is_configured() -> bool {
-    true
+    false
 }
 
 pub fn debug_auto_check_enabled() -> bool {
